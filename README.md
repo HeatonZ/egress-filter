@@ -157,7 +157,12 @@ Eviction is **off by default**. Run a while with `EF_EVICT=false` and read
 | `EF_PROXY_TOKEN` | — | default instance's Resin token, used for the hop to Resin |
 | `EF_LISTEN_REVERSE` | `:8080` | reverse entry |
 | `EF_LISTEN_FORWARD` | `:1080` | forward entry |
-| `EF_LISTEN_STATUS` | `:9090` | `/healthz`, `/status` |
+| `EF_LISTEN_STATUS` | `:9090` | `/healthz`, `/status`, token-protected `/subscription/<EF_SUBSCRIPTION_TOKEN>` |
+| `EF_LISTEN_FORWARD_PORT` | `1080` | Port written into generated SOCKS5 subscription URIs |
+| `EF_SUBSCRIPTION_HOST` | `egress-filter` | Host written into subscription URIs; use the container DNS name reachable by oc2api |
+| `EF_SUBSCRIPTION_TOKEN` | — | Required path secret for the subscription endpoint; set a high-entropy value |
+| `EF_SUBSCRIPTION_LEASES` | — | Comma-separated fixed lease membership for the oc2api subscription; only these leases are returned, regardless of other discovered leases |
+
 | `EF_LISTEN_TERMINATE` | *(off)* | TLS-terminating forward entry; empty disables it |
 | `EF_CA_DIR` | `/data/ca` | where the signing CA is stored; must persist |
 | `EF_DISCOVERY_INTERVAL` | `60s` | lease refresh |
@@ -168,6 +173,28 @@ Eviction is **off by default**. Run a while with `EF_EVICT=false` and read
 | `EF_EVICT_COOLDOWN` | `10m` | minimum gap between deletions of one account |
 | `EF_LAZY_TTL` | `10m` | how long a client-named lease discovery never lists stays in the pool |
 | `EF_BLOCKED_TTL` | `2m` | how long a withdrawal holds before the route is reopened regardless |
+
+## Subscription for oc2api
+
+The status listener also exposes `GET /subscription/<EF_SUBSCRIPTION_TOKEN>`. The
+path token protects the generated URI list from anonymous access; keep it
+private. Set `EF_SUBSCRIPTION_LEASES` to the exact comma-separated lease names
+oc2api should receive. Other discovered Resin leases are never included. The
+configured lease names stay fixed even when Resin reassigns their egress IPs;
+that preserves oc2api's node membership and lets egress-filter's per-lease
+routing continue to follow the lease. The response is plain text with one
+`socks5://<platform>.<lease>:<proxy-password>@<host>:<port>` URI per configured
+lease, which oc2api's `PROXY_SUBSCRIPTION_URL` parser accepts directly.
+
+Example environment:
+
+```dotenv
+EF_SUBSCRIPTION_TOKEN=<long-random-secret>
+EF_SUBSCRIPTION_HOST=egress-filter
+EF_LISTEN_FORWARD_PORT=1080
+```
+
+For oc2api, set `PROXY_SUBSCRIPTION_URL=http://egress-filter:9090/subscription/<same-token>` and ensure both containers share a network where the status listener is reachable. The token is used only in the URL path; it is not returned in the body.
 
 ## Several Resin instances
 

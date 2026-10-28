@@ -129,6 +129,7 @@ func main() {
 		fmt.Fprintf(w, "ok ready=%d total=%d\n", c["ready"], c["total"])
 	})
 	statusMux.HandleFunc("/status", app.Status(p, started, sched.Evicted))
+	statusMux.HandleFunc("/subscription/", app.Subscription(cfg.Platform, cfg.SubscriptionHost, cfg.ForwardPort, cfg.Password, cfg.SubscriptionToken, cfg.SubscriptionLeases))
 
 	statusSrv := &http.Server{Addr: cfg.StatusAddr, Handler: statusMux}
 	revSrv := &http.Server{
@@ -216,9 +217,13 @@ func main() {
 }
 
 type config struct {
-	ReverseAddr string
-	ForwardAddr string
-	StatusAddr  string
+	ReverseAddr        string
+	ForwardAddr        string
+	ForwardPort        int
+	StatusAddr         string
+	SubscriptionHost   string
+	SubscriptionToken  string
+	SubscriptionLeases []string
 
 	// TerminateAddr serves a TLS-terminating forward proxy, which is the only
 	// forward shape that can see HTTP status codes.
@@ -279,22 +284,26 @@ type upstreamConfig struct {
 
 func loadConfig() config {
 	c := config{
-		ReverseAddr:       env("EF_LISTEN_REVERSE", ":8080"),
-		ForwardAddr:       env("EF_LISTEN_FORWARD", ":1080"),
-		StatusAddr:        env("EF_LISTEN_STATUS", ":9090"),
-		TerminateAddr:     env("EF_LISTEN_TERMINATE", ""),
-		CAFile:            env("EF_CA_DIR", "/data/ca"),
-		ResinURL:          env("EF_RESIN_URL", "http://resin:2260"),
-		ResinToken:        env("EF_RESIN_TOKEN", ""),
-		Platform:          env("EF_PLATFORM", "opencode"),
-		PlatformID:        env("EF_PLATFORM_ID", ""),
-		ProxyAddr:         env("EF_PROXY_ADDR", "resin:2260"),
-		ProxyToken:        env("EF_PROXY_TOKEN", ""),
-		TargetHost:        env("EF_TARGET_HOST", "opencode.ai"),
-		ProbeInterval:     duration("EF_PROBE_INTERVAL", 10*time.Minute),
-		DiscoveryInterval: duration("EF_DISCOVERY_INTERVAL", 60*time.Second),
-		ProbeConcurrency:  integer("EF_PROBE_CONCURRENCY", 4),
-		FailThreshold:     integer("EF_FAIL_THRESHOLD", 5),
+		ReverseAddr:        env("EF_LISTEN_REVERSE", ":8080"),
+		ForwardAddr:        env("EF_LISTEN_FORWARD", ":1080"),
+		ForwardPort:        integer("EF_LISTEN_FORWARD_PORT", 1080),
+		StatusAddr:         env("EF_LISTEN_STATUS", ":9090"),
+		SubscriptionHost:   env("EF_SUBSCRIPTION_HOST", "egress-filter"),
+		SubscriptionToken:  env("EF_SUBSCRIPTION_TOKEN", ""),
+		SubscriptionLeases: csvList(env("EF_SUBSCRIPTION_LEASES", "")),
+		TerminateAddr:      env("EF_LISTEN_TERMINATE", ""),
+		CAFile:             env("EF_CA_DIR", "/data/ca"),
+		ResinURL:           env("EF_RESIN_URL", "http://resin:2260"),
+		ResinToken:         env("EF_RESIN_TOKEN", ""),
+		Platform:           env("EF_PLATFORM", "opencode"),
+		PlatformID:         env("EF_PLATFORM_ID", ""),
+		ProxyAddr:          env("EF_PROXY_ADDR", "resin:2260"),
+		ProxyToken:         env("EF_PROXY_TOKEN", ""),
+		TargetHost:         env("EF_TARGET_HOST", "opencode.ai"),
+		ProbeInterval:      duration("EF_PROBE_INTERVAL", 10*time.Minute),
+		DiscoveryInterval:  duration("EF_DISCOVERY_INTERVAL", 60*time.Second),
+		ProbeConcurrency:   integer("EF_PROBE_CONCURRENCY", 4),
+		FailThreshold:      integer("EF_FAIL_THRESHOLD", 5),
 		// One blocked 403 is enough: the egress is proven dead for this
 		// upstream, so every further request through it is wasted.
 		BlockedThreshold: integer("EF_BLOCKED_THRESHOLD", 1),
@@ -374,6 +383,17 @@ func integer(k string, def int) int {
 		}
 	}
 	return def
+}
+
+func csvList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts
 }
 
 func boolean(k string, def bool) bool {
