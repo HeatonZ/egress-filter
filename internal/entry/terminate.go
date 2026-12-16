@@ -10,6 +10,7 @@ package entry
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HeatonZ/egress-filter/internal/httpx"
 	"github.com/HeatonZ/egress-filter/internal/mitm"
 	"github.com/HeatonZ/egress-filter/internal/pool"
 	"github.com/HeatonZ/egress-filter/internal/probe"
@@ -51,6 +53,9 @@ type Terminator struct {
 	Evictor Evictor
 	// UpstreamRoots verifies the upstream certificate. Nil means system roots.
 	UpstreamRoots *x509.CertPool
+	// BunUpstream makes the upstream TLS hop use the Bun-shaped transport from
+	// opencode2api instead of crypto/tls + net/http. Prototype toggle.
+	BunUpstream bool
 
 	// dial is the egress hop. It is a field so tests can substitute a direct
 	// connection without standing up Resin; production leaves it nil.
@@ -154,6 +159,9 @@ func (t *Terminator) handleStream(client *tls.Conn, host, port, pinned string) {
 
 // roundTrip forwards one request and writes the response back.
 func (t *Terminator) roundTrip(client *tls.Conn, req *http.Request, host, port, pinned string) bool {
+	if t.BunUpstream {
+		return t.roundTripBun(client, req, host, port, pinned)
+	}
 	// The tunnel pin is the default; a request header wins when present so a
 	// caller that multiplexes several accounts over one tunnel still works.
 	if perRequest := req.Header.Get("X-Egress-Route"); perRequest != "" {
@@ -242,6 +250,68 @@ func (t *Terminator) roundTrip(client *tls.Conn, req *http.Request, host, port, 
 
 	// Connection reuse is only safe when the response was fully framed.
 	return !resp.Close && req.Close == false
+}
+
+// roundTripBun forwards one request using the Bun-shaped uTLS/HTTP1.1
+// transport copied from opencode2api's internal/httpx package.
+func (t *Terminator) roundTripBun(client *tls.Conn, req *http.Request, host, port, pinned string) bool {
+	if perRequest := req.Header.Get("X-Egress-Route"); perRequest != "" {
+		pinned = perRequest
+	}
+	route, account := t.choose(pinned)
+	if account == "" {
+		msg := "no healthy egress"
+		if pinned != "" && pinned != "auto" {
+			msg = "pinned egress unavailable"
+		}
+		writeStatus(client, http.StatusServiceUnavailable, msg)
+		return false
+	}
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return t.dialEgress(route, addr)
+	}
+	tr, err := httpx.NewBunTransport(httpx.BunOptions{
+		DialContext:           dial,
+		ConnectTimeout:        15 * time.Second,
+		ResponseHeaderTimeout: t.HeaderTimeout,
+		DisableKeepAlives:     true,
+	})
+	if err != nil {
+		writeStatus(client, http.StatusBadGateway, "bun transport init failed")
+		return false
+	}
+	out := req.Clone(req.Context())
+	out.URL.Scheme = "https"
+	out.URL.Host = net.JoinHostPort(host, port)
+	if out.Host == "" {
+		out.Host = host
+	}
+	start := time.Now()
+	resp, err := tr.RoundTrip(out)
+	if err != nil {
+		verdict := pool.VerdictUnknown
+		if pool.IsTimeout(err) {
+			verdict = pool.VerdictTimeout
+		}
+		t.Pool.Record(route.Key, verdict, time.Since(start), "bun upstream: "+err.Error())
+		t.evictIfBlocked(route.Key)
+		writeStatus(client, http.StatusBadGateway, "upstream request failed")
+		return false
+	}
+	defer resp.Body.Close()
+	cp := &captureReader{src: resp.Body}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		cp.limit = t.CaptureBytes
+		if cp.limit <= 0 {
+			cp.limit = 8 << 10
+		}
+	}
+	resp.Body = cp
+	if err := resp.Write(client); err != nil {
+		return false
+	}
+	t.observe(route.Key, resp.StatusCode, resp.Header.Get("Content-Encoding"), cp.buf, time.Since(start))
+	return !resp.Close && !req.Close
 }
 
 func (t *Terminator) observe(key string, status int, encoding string, prefix []byte, latency time.Duration) {

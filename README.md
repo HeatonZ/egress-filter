@@ -120,6 +120,15 @@ the directory must be a volume.
 Pin an egress per request with `X-Egress-Route: <account>`; without it the pool
 picks one.
 
+Set `EF_BUN_UPSTREAM=true` to make this entry's upstream TLS hop use the Bun
+ClientHello and HTTP/1.1 layout from `opencode2api`'s `internal/httpx`
+(GPL-3.0-or-later, see `internal/httpx/LICENSE`) instead of Go's default TLS
+client. Clients still trust the entry's CA; TLS is terminated twice, and the
+upstream connection presents a Bun client fingerprint while keeping the entry
+able to read status codes. This is off by default because it only matters for
+upstreams that fingerprint the client. It is intended for OpenCode's
+TLS-terminating port; leave Kilo on its existing path or another instance.
+
 ## Withdrawal
 
 After `EF_FAIL_THRESHOLD` consecutive failures the route is withheld, and its
@@ -162,8 +171,8 @@ Eviction is **off by default**. Run a while with `EF_EVICT=false` and read
 | `EF_SUBSCRIPTION_HOST` | `egress-filter` | Host written into subscription URIs; use the container DNS name reachable by oc2api |
 | `EF_SUBSCRIPTION_TOKEN` | — | Required path secret for the subscription endpoint; set a high-entropy value |
 | `EF_SUBSCRIPTION_LEASES` | — | Comma-separated fixed lease membership for the oc2api subscription; only these leases are returned, regardless of other discovered leases |
-
 | `EF_LISTEN_TERMINATE` | *(off)* | TLS-terminating forward entry; empty disables it |
+| `EF_BUN_UPSTREAM` | `false` | use opencode2api's Bun-shaped uTLS/HTTP1.1 transport for the TLS-terminating entry's upstream hop |
 | `EF_CA_DIR` | `/data/ca` | where the signing CA is stored; must persist |
 | `EF_DISCOVERY_INTERVAL` | `60s` | lease refresh |
 | `EF_FAIL_THRESHOLD` | `5` | consecutive ordinary failures before withdrawal |
