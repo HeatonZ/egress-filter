@@ -193,6 +193,7 @@ func main() {
 				DialTimeout:   15 * time.Second,
 				HeaderTimeout: cfg.HeaderTimeout,
 				Evictor:       sched,
+				BunUpstream:   cfg.BunUpstream,
 			}
 			termSrv := &http.Server{Handler: term, ReadHeaderTimeout: 30 * time.Second}
 			go func() {
@@ -269,6 +270,9 @@ type config struct {
 	// HeaderTimeout bounds how long one egress may take to answer with
 	// response headers before the attempt counts as a timeout.
 	HeaderTimeout time.Duration
+	// BunUpstream uses opencode2api's Bun-shaped uTLS transport for the
+	// TLS-terminating entry's upstream hop. Prototype toggle.
+	BunUpstream bool
 }
 
 // upstreamConfig describes one Resin instance. It is the JSON shape accepted by
@@ -317,6 +321,7 @@ func loadConfig() config {
 		LazyTTL:            duration("EF_LAZY_TTL", 10*time.Minute),
 		BlockedTTL:         duration("EF_BLOCKED_TTL", 2*time.Minute),
 		HeaderTimeout:      duration("EF_UPSTREAM_HEADER_TIMEOUT", 60*time.Second),
+		BunUpstream:        boolean("EF_BUN_UPSTREAM", false),
 	}
 	// The aggregator password defaults to the old single-instance token so an
 	// existing deployment keeps working without a new variable.
