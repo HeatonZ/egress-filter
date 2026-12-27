@@ -132,9 +132,16 @@ TLS-terminating port; leave Kilo on its existing path or another instance.
 ## Withdrawal
 
 After `EF_FAIL_THRESHOLD` consecutive failures the route is withheld, and its
-lease binding is deleted so Resin re-allocates it. Deletion is rate-limited per
-account (`EF_EVICT_COOLDOWN`) so one noisy window cannot churn the same lease
-repeatedly.
+lease binding is deleted so Resin re-allocates it. There is no time-based
+eviction cooldown: every fresh withdrawal can delete the lease again. In-flight
+deletions are coalesced per route (upstream plus account when several upstreams
+are configured), so at most one DELETE is active for a route. As soon as it
+finishes, a fresh withdrawal may delete again, including a retry right after a
+failure or cancellation. The in-flight guard lives outside the route entry, so a
+health reset or a discovery drop followed by `Ensure` cannot bypass it while the
+DELETE is still running. Deleting the binding does not guarantee a different
+egress IP: Resin may allocate the same node again; this only removes the sticky
+lease binding.
 
 **A withdrawal is always a pause, never a retirement.** Every entry that
 withdraws a route asks for eviction (reverse, TLS-terminating, and SOCKS5 — the
@@ -142,9 +149,11 @@ last one on a failed dial, which is all a byte tunnel can observe). When the
 lease is deleted the streak is cleared in the same step: the failures belonged
 to the old egress, and carrying them onto the new one would withdraw it again on
 its first unlucky response. When no deletion happens — eviction disabled, no
-owning upstream, a failed delete, a second withdrawal inside the cooldown, a
-full queue — the streak is cleared in place instead, because a withheld route is
-never selected and so could never record the success that clears it.
+owning upstream, a failed delete, a full queue — the streak is cleared in place
+instead, because a withheld route is never selected and so could never record
+the success that clears it. A queued duplicate that loses the per-route claim
+does not delete or reset anything itself; the owner clears the withdrawal when
+its attempt ends.
 
 `EF_BLOCKED_TTL` is the backstop behind all of that: any withdrawal still in
 place after it is reopened, whoever failed to release it. A route must never be
@@ -179,7 +188,6 @@ Eviction is **off by default**. Run a while with `EF_EVICT=false` and read
 | `EF_BLOCKED_THRESHOLD` | `1` | consecutive blocked 403s before withdrawal; a blocked egress is dead, not unlucky |
 | `EF_RATE_LIMIT_THRESHOLD` | `1` | consecutive 429s before withdrawal; separate because a 429 is a quota state, not bad luck |
 | `EF_EVICT` | `false` | delete leases of blocked routes |
-| `EF_EVICT_COOLDOWN` | `10m` | minimum gap between deletions of one account |
 | `EF_LAZY_TTL` | `10m` | how long a client-named lease discovery never lists stays in the pool |
 | `EF_BLOCKED_TTL` | `2m` | how long a withdrawal holds before the route is reopened regardless |
 

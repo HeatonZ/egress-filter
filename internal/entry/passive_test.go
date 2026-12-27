@@ -87,7 +87,11 @@ func TestPassiveDetectsBlockedEgress(t *testing.T) {
 	if resp.StatusCode != 403 {
 		t.Fatalf("status = %d, want 403 passthrough", resp.StatusCode)
 	}
-	waitFor(t, func() bool { return snapshotFor(p, "leaseA").ConsecFail >= 1 })
+	// Record publishes the verdict before observe calls the evictor; waiting
+	// only for the verdict races that final callback after the response flush.
+	waitFor(t, func() bool {
+		return snapshotFor(p, "leaseA").ConsecFail >= 1 && ev.count() > 0
+	})
 	var snap pool.Snapshot
 	for _, s := range p.Snapshots() {
 		if s.Key == "leaseA" {
@@ -132,8 +136,11 @@ func TestPassiveShapeRejectionCounts(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	// The verdict is applied after the response is written, so wait for it.
-	waitFor(t, func() bool { return snapshotOf(p, "leaseA").State == pool.StateBlocked })
+	// The verdict and eviction callback both follow the response flush. Wait
+	// for the side effect too, not just the health state published before it.
+	waitFor(t, func() bool {
+		return snapshotOf(p, "leaseA").State == pool.StateBlocked && ev.count() > 0
+	})
 	if ev.count() == 0 {
 		t.Fatal("a withdrawn route was never handed to the evictor")
 	}

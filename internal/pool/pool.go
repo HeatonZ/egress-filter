@@ -148,8 +148,8 @@ type Options struct {
 	// BlockedTTL bounds how long a route stays withdrawn.
 	//
 	// A withdrawal is a pause, never a retirement. The data paths clear it when
-	// they act on it, but a path with no evictor, a failed delete, or a delete
-	// refused by the cooldown would otherwise leave the route out of selection
+	// they act on it, but a path with no evictor or a failed delete would
+	// otherwise leave the route out of selection
 	// for good — and a route that is never selected can never record the
 	// success that would bring it back. This TTL is the structural guarantee
 	// that no egress is stuck, whatever the caller did or failed to do.
@@ -202,9 +202,6 @@ type entry struct {
 	lastProbeAt  time.Time
 	lastOKAt     time.Time
 	probeLatency time.Duration
-	// lastEvictAt records the last time this route's lease was deleted, so a
-	// single noisy window cannot trigger repeated deletions.
-	lastEvictAt time.Time
 	// blockedAt is when the route was withdrawn. It exists so the withdrawal
 	// can expire: a route that is never selected can never record the success
 	// that would clear it, so without a deadline any missed release path would
@@ -227,13 +224,19 @@ type Pool struct {
 	// order preserves insertion order so callers get a stable rotation instead
 	// of Go's randomised map iteration.
 	order []string
+	// evicting holds route keys with a DELETE in flight. It lives on the Pool,
+	// not on an entry, so Reset or discovery dropping and re-ensuring a route
+	// cannot discard the guard while the HTTP request is still running. The key
+	// is the full route key, which includes the upstream when several exist.
+	evicting map[string]struct{}
 }
 
 // New creates an empty pool.
 func New(opts Options) *Pool {
 	return &Pool{
-		opts:    opts.withDefaults(),
-		entries: make(map[string]*entry),
+		opts:     opts.withDefaults(),
+		entries:  make(map[string]*entry),
+		evicting: make(map[string]struct{}),
 	}
 }
 
@@ -388,8 +391,8 @@ func (p *Pool) Record(key string, v Verdict, latency time.Duration, detail strin
 //
 // A withdrawn route is never selected, so it cannot record the success that
 // would clear it. Every release path clears the streak when it acts, but a
-// caller that never acts — an entry with no evictor, a delete the cooldown
-// refused, a control plane that was down — would otherwise leave the route out
+// caller that never acts — an entry with no evictor or a control plane that
+// was down — would otherwise leave the route out
 // of the pool for the life of the process. This is the backstop: a withdrawal
 // is always a pause, and this is what makes that true regardless of callers.
 func (p *Pool) releaseExpired(now time.Time) []string {
@@ -446,10 +449,11 @@ func (p *Pool) Blocked(key string) bool {
 //
 // Any withdrawn route is evictable, whatever produced the failures: a route
 // that reached the threshold is not serving, and the only way back is a fresh
-// lease. The cooldown stops the same account being deleted repeatedly inside
-// one window. Reserving before the delete keeps concurrent requests from all
-// firing the same eviction.
-func (p *Pool) ClaimEviction(key string, cooldown time.Duration) bool {
+// lease. Reserving before the delete keeps concurrent requests from all firing
+// the same eviction, but does not delay a fresh withdrawal after completion.
+// The guard lives on the Pool keyed by the full route key, so Reset or
+// discovery deleting and re-ensuring the route cannot bypass an in-flight delete.
+func (p *Pool) ClaimEviction(key string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -460,22 +464,44 @@ func (p *Pool) ClaimEviction(key string, cooldown time.Duration) bool {
 	if e.state != StateBlocked {
 		return false
 	}
-	now := p.opts.Now()
-	if !e.lastEvictAt.IsZero() && now.Sub(e.lastEvictAt) < cooldown {
+	if _, busy := p.evicting[key]; busy {
 		return false
 	}
-	e.lastEvictAt = now
+	p.evicting[key] = struct{}{}
 	return true
 }
 
-// ReleaseEviction puts the cooldown back after a failed delete, so a transient
-// control-plane error does not silence eviction for the whole cooldown window.
+// ReleaseEviction releases an in-flight deletion claim without changing the
+// route's health. A later withdrawal may claim again immediately.
 func (p *Pool) ReleaseEviction(key string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.entries[key]; ok {
-		e.lastEvictAt = time.Time{}
+	delete(p.evicting, key)
+}
+
+// CompleteEviction releases the in-flight guard and reopens the withdrawal in
+// one critical section. A successful deletion resets all old lease evidence;
+// a failed deletion only resets a still-withdrawn route, preserving any valid
+// observations that already made it ready or suspect while DELETE ran.
+// Completing under one lock leaves no window where a fresh withdrawal is
+// refused the guard after the old health was reset. There is no time delay.
+func (p *Pool) CompleteEviction(key string, deleted bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.evicting, key)
+	if e, ok := p.entries[key]; ok && (deleted || e.state == StateBlocked) {
+		resetEntry(e)
 	}
+}
+
+func resetEntry(e *entry) {
+	e.state = StateReady
+	e.consecOK = 0
+	e.consecFail = 0
+	e.lastVerdict = VerdictUnknown
+	e.lastDetail = ""
+	e.lastError = ""
+	e.blockedAt = time.Time{}
 }
 
 // Reset clears a route's health so the next observation starts clean. Used when
@@ -485,13 +511,7 @@ func (p *Pool) Reset(key string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.entries[key]; ok {
-		e.state = StateReady
-		e.consecOK = 0
-		e.consecFail = 0
-		e.lastVerdict = VerdictUnknown
-		e.lastDetail = ""
-		e.lastError = ""
-		e.blockedAt = time.Time{}
+		resetEntry(e)
 	}
 }
 

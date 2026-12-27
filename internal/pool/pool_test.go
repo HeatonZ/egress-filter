@@ -245,23 +245,23 @@ func TestClaimEvictionGuards(t *testing.T) {
 	seed(p, "a")
 
 	// Not blocked yet: nothing to claim.
-	if p.ClaimEviction("a", time.Minute) {
+	if p.ClaimEviction("a") {
 		t.Fatal("must not claim eviction for a healthy route")
 	}
 
 	failN(p, "a", defaultThreshold)
-	if !p.ClaimEviction("a", time.Minute) {
+	if !p.ClaimEviction("a") {
 		t.Fatal("should claim eviction for a blocked route")
 	}
-	// Second claim inside the cooldown must be refused, so concurrent blocked
-	// responses collapse into one deletion.
-	if p.ClaimEviction("a", time.Minute) {
-		t.Fatal("second claim within cooldown must be refused")
+	// An in-flight claim must be refused, so concurrent blocked responses
+	// collapse into one deletion.
+	if p.ClaimEviction("a") {
+		t.Fatal("second in-flight claim must be refused")
 	}
 
 	// A failed delete releases the claim so the next attempt can retry.
 	p.ReleaseEviction("a")
-	if !p.ClaimEviction("a", time.Minute) {
+	if !p.ClaimEviction("a") {
 		t.Fatal("released claim should be claimable again")
 	}
 }
@@ -278,11 +278,11 @@ func TestClaimEvictionAcceptsAnyBlockedRoute(t *testing.T) {
 	if p.Snapshots()[0].State != StateBlocked {
 		t.Fatal("precondition: repeated unknown failures should block")
 	}
-	if !p.ClaimEviction("a", time.Minute) {
+	if !p.ClaimEviction("a") {
 		t.Fatal("a blocked route must be evictable")
 	}
-	if p.ClaimEviction("a", time.Minute) {
-		t.Fatal("the cooldown did not stop a second deletion in the same window")
+	if p.ClaimEviction("a") {
+		t.Fatal("an in-flight claim did not stop a duplicate deletion")
 	}
 }
 
