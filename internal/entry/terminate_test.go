@@ -100,8 +100,11 @@ func TestTerminateSeesBlockedStatus(t *testing.T) {
 	if resp.StatusCode != 403 {
 		t.Fatalf("upstream did not answer 403, got %d", resp.StatusCode)
 	}
-	// One blocked 403 is enough now: the egress is proven dead.
-	waitFor(t, func() bool { return snapshotOf(p, "leaseA").ConsecFail == 1 })
+	// One blocked 403 is enough now: the egress is proven dead. Record publishes
+	// the health update before the eviction callback, so wait for both.
+	waitFor(t, func() bool {
+		return snapshotOf(p, "leaseA").ConsecFail == 1 && ev.count() > 0
+	})
 	if got := snapshotOf(p, "leaseA").State; got != pool.StateBlocked {
 		t.Fatalf("state after one blocked = %v, want blocked", got)
 	}

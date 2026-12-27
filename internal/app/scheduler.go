@@ -25,10 +25,6 @@ type Config struct {
 	// Evict enables deleting the lease binding of a route that live traffic
 	// proved blocked.
 	Evict bool
-	// EvictCooldown is the minimum gap between two deletions of the same
-	// account. Without it one noisy window can delete the same lease repeatedly
-	// as it is re-allocated onto equally bad nodes.
-	EvictCooldown time.Duration
 }
 
 // Source is one Resin instance discovery reads leases from. Several may be
@@ -141,7 +137,7 @@ func (s *Scheduler) discover(ctx context.Context) {
 
 	sources := s.sources()
 	// With one instance the key stays the bare account, so existing status
-	// output and eviction cooldowns are unchanged. With several, the name has to
+	// output remains unchanged. With several, the name has to
 	// be part of the key or two instances holding the same account name would
 	// collapse into one route.
 	multi := len(sources) > 1
@@ -207,29 +203,22 @@ func (s *Scheduler) evict(ctx context.Context, account string) {
 		s.releaseWithdrawal(account)
 		return
 	}
-	cooldown := s.Cfg.EvictCooldown
-	if cooldown <= 0 {
-		cooldown = 10 * time.Minute
-	}
 	src, lease, ok := s.ownerOf(account)
 	if !ok {
-		s.Pool.ReleaseEviction(account)
 		s.Log.Warn("evict: route has no owning upstream", "route", account)
-		// Nothing was deleted, so the failures still stand against a route that
-		// will keep being used. Releasing it lets the count start over instead
-		// of retiring the route for good.
+		// This caller never claimed the eviction guard, so it must not release
+		// one owned by a DELETE still in flight for the same route. It only
+		// reopens the withdrawal because this attempt will never delete it.
 		s.releaseWithdrawal(account)
 		return
 	}
 
 	// Claim before deleting so concurrent blocked responses for the same
 	// account collapse into one deletion.
-	if !s.Pool.ClaimEviction(account, cooldown) {
-		// Either the lease was already re-allocated inside the cooldown window
-		// or the route recovered while this was queued. Either way it must not
-		// stay withdrawn: nothing in the passive path can clear a route that is
-		// never selected.
-		s.releaseWithdrawal(account)
+	if !s.Pool.ClaimEviction(account) {
+		// Another deletion owns the route, or it recovered while this was
+		// queued. In either case the owner finishes the attempt and clears the
+		// withdrawal; releasing either here would bypass an in-flight DELETE.
 		return
 	}
 
@@ -237,24 +226,25 @@ func (s *Scheduler) evict(ctx context.Context, account string) {
 	defer cancel()
 
 	if err := src.Client.DeleteLease(cctx, src.PlatformID, lease); err != nil {
-		s.Pool.ReleaseEviction(account)
 		s.mu.Lock()
 		s.failed++
 		s.mu.Unlock()
 		s.Log.Warn("delete lease failed", "account", lease, "upstream", src.Name, "error", err)
 		// The lease still points at the bad node, but leaving the route blocked
 		// would retire it for good: blocked routes are never selected, so no
-		// further failure would ever queue another delete attempt. Release the
-		// withdrawal and let the next threshold retry the deletion.
-		s.releaseWithdrawal(account)
+		// further failure would ever queue another delete attempt. Complete
+		// clears a still-withdrawn route and releases the guard atomically so
+		// the next threshold retries immediately. Keep evidence if intervening
+		// observations already made the route ready or suspect.
+		s.Pool.CompleteEviction(account, false)
 		return
 	}
 
 	// The lease is gone, so the next request through this account gets a fresh
-	// node. Clearing the streak in the same step is the whole point of the
-	// design: the failures belonged to the old egress, and carrying them over
-	// would withdraw the route again on its first unlucky response.
-	s.Pool.Reset(account)
+	// node. Complete clears the streak and releases the guard in the same
+	// critical section: the failures belonged to the old egress, and a fresh
+	// failure recorded right after must be able to claim its own eviction.
+	s.Pool.CompleteEviction(account, true)
 
 	s.mu.Lock()
 	s.evicted++
@@ -281,9 +271,9 @@ func (s *Scheduler) releaseWithdrawal(key string) {
 
 // sweepWithdrawals is gone on purpose: with passive-only observation a blocked
 // route is never selected, so it can never record the success that would clear
-// it. Every withdrawal is therefore released where it is handled — after the
-// lease is deleted, after a failed delete, and when the cooldown refuses a
-// second deletion — and Pool.BlockedTTL reopens anything a path still missed.
+// it. Withdrawals are released where they are handled, and Pool.BlockedTTL
+// reopens anything a path still missed. A duplicate queued request leaves the
+// in-flight owner to complete the withdrawal rather than clearing its health.
 // No timer in this package is needed for correctness.
 
 // ownerOf resolves a route key to the instance that owns it and the bare lease

@@ -98,7 +98,6 @@ func main() {
 		Platform:          cfg.Platform,
 		DiscoveryInterval: cfg.DiscoveryInterval,
 		Evict:             cfg.Evict,
-		EvictCooldown:     cfg.EvictCooldown,
 	}, log)
 	sched.Sources = sources
 	rev.Evictor = sched
@@ -261,7 +260,6 @@ type config struct {
 	RateLimitThreshold int
 	RecoverThreshold   int
 	Evict              bool
-	EvictCooldown      time.Duration
 	// LazyTTL expires a route a client named that discovery never lists.
 	LazyTTL time.Duration
 	// BlockedTTL bounds how long a route stays withdrawn before it is reopened
@@ -317,7 +315,6 @@ func loadConfig() config {
 		RateLimitThreshold: integer("EF_RATE_LIMIT_THRESHOLD", 1),
 		RecoverThreshold:   integer("EF_RECOVER_THRESHOLD", 2),
 		Evict:              boolean("EF_EVICT", false),
-		EvictCooldown:      duration("EF_EVICT_COOLDOWN", 10*time.Minute),
 		LazyTTL:            duration("EF_LAZY_TTL", 10*time.Minute),
 		BlockedTTL:         duration("EF_BLOCKED_TTL", 2*time.Minute),
 		HeaderTimeout:      duration("EF_UPSTREAM_HEADER_TIMEOUT", 60*time.Second),
